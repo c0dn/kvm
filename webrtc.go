@@ -11,22 +11,29 @@ import (
 	"github.com/jetkvm/kvm/internal/diagnostics"
 	"github.com/jetkvm/kvm/internal/hidrpc"
 	"github.com/jetkvm/kvm/internal/logging"
+	"github.com/jetkvm/kvm/internal/osservices"
 	"github.com/jetkvm/kvm/internal/playoutdelay"
+	"github.com/jetkvm/kvm/internal/rtpclock"
 	"github.com/jetkvm/kvm/internal/sync"
+	"github.com/jetkvm/kvm/internal/timinglog"
 	"github.com/jetkvm/kvm/internal/usbgadget"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/gin-gonic/gin"
+	"github.com/pion/dtls/v3"
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
 	"github.com/rs/zerolog"
 )
 
 type Session struct {
 	peerConnection           *webrtc.PeerConnection
 	VideoTrack               *webrtc.TrackLocalStaticSample
+	videoTap                 *timinglog.VideoTap
 	AudioTrack               *webrtc.TrackLocalStaticSample
 	ControlChannel           *webrtc.DataChannel
 	RPCChannel               *webrtc.DataChannel
@@ -45,7 +52,52 @@ type Session struct {
 	done               chan struct{}
 	closeOnce          sync.Once
 
+	inputMu      sync.RWMutex
+	inputRetired bool
+
+	paste *pasteRun
+
 	codecMimeType string
+
+	local     bool
+	signaling *websocket.Conn
+
+	videoClockMu sync.Mutex
+	videoClock   rtpclock.Clock
+	videoSource  videoClockSource
+}
+
+type videoClockSource int
+
+const (
+	videoClockHardware videoClockSource = iota
+	videoClockService
+)
+
+// writeVideoFrame writes one frame with the capture time of its source. The
+// hardware capture and service video have different capture clocks, so the
+// first frame after a change of source moves the RTP clock by one nominal
+// frame.
+func (s *Session) writeVideoFrame(source videoClockSource, frame []byte, pts time.Duration) error {
+	s.videoClockMu.Lock()
+	defer s.videoClockMu.Unlock()
+
+	step := s.videoClock.Advance(pts)
+	if source != s.videoSource {
+		s.videoSource = source
+		if source == videoClockHardware {
+			hardwareKeyframes.request()
+		}
+		if step > 0 {
+			step = rtpclock.RestartStep
+		}
+	}
+	if step > 0 {
+		if err := s.VideoTrack.WriteSample(media.Sample{Duration: step}); err != nil {
+			return err
+		}
+	}
+	return s.VideoTrack.WriteSample(media.Sample{Data: frame})
 }
 
 var (
@@ -122,7 +174,9 @@ func (s *Session) resetKeepAliveTime() {
 
 type hidQueueMessage struct {
 	webrtc.DataChannelMessage
-	channel string
+	channel   string
+	admission uint64
+	paste     *pasteRun
 }
 
 type SessionConfig struct {
@@ -147,14 +201,10 @@ func negotiateAudioCodec(offerSDP string) string {
 	return ""
 }
 
-// attachAudioTrack adds an outgoing audio track when audio is enabled, the USB
-// gadget allows audio, and the browser advertised a codec we support. No-op
-// otherwise; the SDP answer just leaves the audio m-line inactive.
+// attachAudioTrack adds an outgoing audio track when the browser advertised a
+// codec we support. No-op otherwise; the SDP answer just leaves the audio
+// m-line inactive. The track carries samples only while audio is enabled.
 func (s *Session) attachAudioTrack(offerSDP string) error {
-	if !effectiveAudioEnabled() {
-		webrtcLogger.Debug().Msg("audio disabled by device config")
-		return nil
-	}
 	audioMime := negotiateAudioCodec(offerSDP)
 	if audioMime == "" {
 		webrtcLogger.Warn().Msg("browser offer has no supported audio codec; audio disabled")
@@ -170,9 +220,36 @@ func (s *Session) attachAudioTrack(offerSDP string) error {
 		return err
 	}
 	s.AudioTrack = track
-	webrtcLogger.Info().Str("codec", audioMime).Msg("audio track enabled")
+	webrtcLogger.Info().Str("codec", audioMime).Msg("audio track added")
 	go drainRTCP(sender)
 	return nil
+}
+
+var dtlsCipherSuites = []dtls.CipherSuiteID{
+	dtls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+	dtls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+	dtls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+	dtls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+	dtls.TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA,
+	dtls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+	dtls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+	dtls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+}
+
+var decodableAudioCodecs = []webrtc.RTPCodecParameters{
+	{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeG722, ClockRate: 8000}, PayloadType: 9},
+	{RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypePCMU, ClockRate: 8000}, PayloadType: 0},
+}
+
+func preferDecodableAudioCodecs(pc *webrtc.PeerConnection) {
+	for _, t := range pc.GetTransceivers() {
+		if t.Kind() != webrtc.RTPCodecTypeAudio {
+			continue
+		}
+		if err := t.SetCodecPreferences(decodableAudioCodecs); err != nil {
+			webrtcLogger.Warn().Err(err).Msg("failed to limit the audio codecs to the ones the device decodes")
+		}
+	}
 }
 
 // drainRTCP reads and discards RTCP packets from a sender. Required for NACK
@@ -180,8 +257,17 @@ func (s *Session) attachAudioTrack(offerSDP string) error {
 func drainRTCP(sender *webrtc.RTPSender) {
 	buf := make([]byte, 1500)
 	for {
-		if _, _, err := sender.Read(buf); err != nil {
+		n, _, err := sender.Read(buf)
+		if err != nil {
 			return
+		}
+		if packets, err := rtcp.Unmarshal(buf[:n]); err == nil {
+			for _, packet := range packets {
+				switch packet.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					requestVideoKeyframe()
+				}
+			}
 		}
 	}
 }
@@ -189,7 +275,16 @@ func drainRTCP(sender *webrtc.RTPSender) {
 // resolveCodec picks the video codec based on user preference and browser support.
 // Always validates against the browser's SDP offer to prevent negotiation failure.
 func resolveCodec(offerSDP string) string {
-	browserSupportsH265 := strings.Contains(strings.ToUpper(offerSDP), "H265")
+	upperSDP := strings.ToUpper(offerSDP)
+	browserSupportsH265 := strings.Contains(upperSDP, "H265")
+	if !browserSupportsH265 && !strings.Contains(upperSDP, "H264") {
+		return ""
+	}
+
+	// An OS Services sender that shows video without H.265 decides.
+	if osServicesPrefersH264() {
+		return webrtc.MimeTypeH264
+	}
 
 	switch config.VideoCodecPreference {
 	case "h265":
@@ -222,18 +317,20 @@ func (s *Session) ExchangeOffer(offerStr string) (string, error) {
 	codec := resolveCodec(offer.SDP)
 	s.codecMimeType = codec
 
-	s.VideoTrack, err = webrtc.NewTrackLocalStaticSample(
-		webrtc.RTPCodecCapability{MimeType: codec}, "video", "kvm")
-	if err != nil {
-		return "", err
-	}
+	if codec != "" {
+		s.VideoTrack, err = webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{MimeType: codec}, "video", "kvm")
+		if err != nil {
+			return "", err
+		}
 
-	rtpSender, err := s.peerConnection.AddTrack(s.VideoTrack)
-	if err != nil {
-		return "", err
-	}
+		rtpSender, err := s.peerConnection.AddTrack(s.VideoTrack)
+		if err != nil {
+			return "", err
+		}
 
-	go drainRTCP(rtpSender)
+		go drainRTCP(rtpSender)
+	}
 
 	if err := s.attachAudioTrack(offer.SDP); err != nil {
 		return "", err
@@ -242,6 +339,19 @@ func (s *Session) ExchangeOffer(offerStr string) (string, error) {
 	// Set the remote SessionDescription
 	if err = s.peerConnection.SetRemoteDescription(offer); err != nil {
 		return "", err
+	}
+	preferDecodableAudioCodecs(s.peerConnection)
+
+	if codec == "" {
+		webrtcLogger.Warn().Msg("browser offer has no H.264 or H.265; session has no video")
+		for _, transceiver := range s.peerConnection.GetTransceivers() {
+			if transceiver.Kind() != webrtc.RTPCodecTypeVideo {
+				continue
+			}
+			if err := transceiver.Stop(); err != nil {
+				return "", err
+			}
+		}
 	}
 
 	// Create answer
@@ -374,6 +484,7 @@ func (s *Session) isClosed() bool {
 }
 
 func (s *Session) close() {
+	s.retireInput()
 	s.closeOnce.Do(func() {
 		close(s.done)
 	})
@@ -402,13 +513,22 @@ func getOnHidMessageHandler(session *Session, scopedLogger *zerolog.Logger, chan
 
 		l.Trace().Msg("received data in HID RPC message handler")
 
+		if hidMessageCountsAsLocalAuthActivity(hidrpc.MessageType(msg.Data[0])) {
+			session.recordLocalAuthActivity()
+		}
+
 		// Cancel before admitting the next message on this ordered channel.
 		// A separate worker can process a late cancel after the old macro has
 		// finished and its replacement has started, canceling the replacement.
 		if hidrpc.MessageType(msg.Data[0]) == hidrpc.TypeCancelKeyboardMacroReport {
-			if !session.isClosed() {
+			if session.acceptsInput() {
 				rpcCancelKeyboardMacro()
 			}
+			return
+		}
+
+		if hidrpc.MessageType(msg.Data[0]) == hidrpc.TypeTypeText && len(msg.Data) > 1 && msg.Data[1]&hidrpc.TypeTextPaste != 0 {
+			receivePastePiece(session, msg.Data)
 			return
 		}
 
@@ -422,6 +542,7 @@ func getOnHidMessageHandler(session *Session, scopedLogger *zerolog.Logger, chan
 		if ok := session.enqueueHidMessage(queueIndex, hidQueueMessage{
 			DataChannelMessage: msg,
 			channel:            channel,
+			admission:          keyboardAdmission.Load(),
 		}); !ok {
 			l.Warn().Int("queueIndex", queueIndex).Msg("received data in HID RPC message handler, but queue is nil")
 			return
@@ -433,6 +554,7 @@ func newSession(config SessionConfig) (*Session, error) {
 	webrtcSettingEngine := webrtc.SettingEngine{
 		LoggerFactory: logging.GetPionDefaultLoggerFactory(),
 	}
+	webrtcSettingEngine.SetDTLSCipherSuites(dtlsCipherSuites...)
 
 	if config.MDNSMode != "" && config.MDNSMode != "disabled" {
 		webrtcSettingEngine.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly)
@@ -466,23 +588,23 @@ func newSession(config SessionConfig) (*Session, error) {
 			iceServer.URLs = config.ICEServers
 			scopedLogger.Info().Interface("iceServers", iceServer.URLs).Msg("Using ICE Servers provided by cloud")
 		}
+	}
 
-		if config.LocalIP == "" || net.ParseIP(config.LocalIP) == nil {
-			scopedLogger.Info().Str("localIP", config.LocalIP).Msg("Local IP address not provided or invalid, won't set ICEAddressRewriteRules")
+	if config.LocalIP == "" || net.ParseIP(config.LocalIP) == nil {
+		scopedLogger.Info().Str("localIP", config.LocalIP).Msg("Local IP address not provided or invalid, won't set ICEAddressRewriteRules")
+	} else {
+		err := webrtcSettingEngine.SetICEAddressRewriteRules(
+			webrtc.ICEAddressRewriteRule{
+				CIDR:            "0.0.0.0/0",
+				External:        []string{config.LocalIP},
+				Mode:            webrtc.ICEAddressRewriteAppend,
+				AsCandidateType: webrtc.ICECandidateTypeSrflx,
+			},
+		)
+		if err != nil {
+			scopedLogger.Warn().Err(err).Str("localIP", config.LocalIP).Msg("Failed to set ICEAddressRewriteRules")
 		} else {
-			err := webrtcSettingEngine.SetICEAddressRewriteRules(
-				webrtc.ICEAddressRewriteRule{
-					CIDR:            "0.0.0.0/0",
-					External:        []string{config.LocalIP},
-					Mode:            webrtc.ICEAddressRewriteAppend,
-					AsCandidateType: webrtc.ICECandidateTypeSrflx,
-				},
-			)
-			if err != nil {
-				scopedLogger.Warn().Err(err).Str("localIP", config.LocalIP).Msg("Failed to set ICEAddressRewriteRules")
-			} else {
-				scopedLogger.Info().Str("localIP", config.LocalIP).Msg("Set ICEAddressRewriteRules for local IP")
-			}
+			scopedLogger.Info().Str("localIP", config.LocalIP).Msg("Set ICEAddressRewriteRules for local IP")
 		}
 	}
 
@@ -513,6 +635,10 @@ func newSession(config SessionConfig) (*Session, error) {
 		return nil, err
 	}
 	interceptorRegistry.Add(playoutdelay.NewFactory())
+	// The tap is the last interceptor: it sees each video packet of the
+	// track one time, and no packet that is sent again.
+	videoTap := &timinglog.VideoTap{}
+	interceptorRegistry.Add(videoTap)
 
 	api := webrtc.NewAPI(
 		webrtc.WithSettingEngine(webrtcSettingEngine),
@@ -529,8 +655,13 @@ func newSession(config SessionConfig) (*Session, error) {
 
 	session := &Session{
 		peerConnection: peerConnection,
+		videoTap:       videoTap,
 		done:           make(chan struct{}),
 		rpcQueue:       make(chan webrtc.DataChannelMessage, 256),
+	}
+	if !config.IsCloud {
+		session.local = true
+		session.signaling = config.ws
 	}
 	session.initQueues()
 	session.initKeysDownStateQueue()
@@ -584,6 +715,7 @@ func newSession(config SessionConfig) (*Session, error) {
 			})
 			// Wait for channel to be open before sending initial state
 			d.OnOpen(func() {
+				go reportLocalVersionAndCapabilities(session)
 				triggerOTAStateUpdate(otaState.ToRPCState())
 				triggerVideoStateUpdate()
 				triggerUSBStateUpdate()
@@ -595,10 +727,22 @@ func newSession(config SessionConfig) (*Session, error) {
 			handleSerialChannel(d)
 		case "cdcacm":
 			handleCDCACMChannel(d)
+		case osservices.TerminalChannelLabel:
+			handleGuestTerminalChannel(d)
+		case cameraChannelLabel:
+			handleCameraChannel(d)
 		default:
 			if strings.HasPrefix(d.Label(), uploadIdPrefix) {
 				go handleUploadChannel(d)
+			} else if strings.HasPrefix(d.Label(), osservices.FileChannelPrefix) {
+				handleGuestFileChannel(d)
 			}
+		}
+	})
+
+	peerConnection.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if track.Kind() == webrtc.RTPCodecTypeAudio {
+			go receiveMicrophone(track)
 		}
 	})
 
@@ -611,6 +755,12 @@ func newSession(config SessionConfig) (*Session, error) {
 			if err != nil {
 				scopedLogger.Warn().Err(err).Msg("failed to write new-ice-candidate to WebRTC signaling channel")
 			}
+		}
+	})
+
+	peerConnection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateConnected {
+			requestVideoKeyframe()
 		}
 	})
 
@@ -637,18 +787,9 @@ func newSession(config SessionConfig) (*Session, error) {
 		}
 		if connectionState == webrtc.ICEConnectionStateClosed {
 			scopedLogger.Debug().Msg("ICE Connection State is closed, unmounting virtual media")
-			if session == currentSession {
-				// Cancel any ongoing keyboard report multi when session closes
-				cancelKeyboardMacro()
-				// Stop pending auto-release timers (avoids unnecessary work),
-				// then clear all keys. keyboardMutex inside KeyboardReport
-				// serialises with any auto-release goroutine already in flight,
-				// so the clear is guaranteed to be the final state.
-				gadget.CancelAllAutoReleaseTimers()
-				_ = rpcKeyboardReport(0, keyboardClearStateKeys)
-				currentSession = nil
-			}
+			endSessionInput(session)
 			session.close()
+			releaseVideoPause(session)
 
 			// Release audio capture if this session owned it; otherwise the
 			// goroutine would keep writing samples to a now-dead track.
@@ -692,8 +833,41 @@ func sessionVideoCodecType(session *Session) int {
 }
 
 func startNativeVideoForSession(session *Session) {
+	videoPauseMu.Lock()
+	defer videoPauseMu.Unlock()
+	startNativeVideoLocked(session)
+}
+
+// startNativeVideoLocked starts the pipeline unless a pause is held. The
+// caller holds videoPauseMu.
+func startNativeVideoLocked(session *Session) {
+	if videoPausedBy != nil || osServicesOwnsVideo() {
+		return
+	}
 	_ = nativeInstance.VideoSetCodecType(sessionVideoCodecType(session))
 	_ = nativeInstance.VideoStart()
+}
+
+// stopNativeVideo stops the pipeline under the pause lock so it cannot
+// interleave with a resume that is starting it.
+func stopNativeVideo() {
+	videoPauseMu.Lock()
+	defer videoPauseMu.Unlock()
+	_ = nativeInstance.VideoStop()
+}
+
+// releaseVideoPause drops a pause held by a closing session and restarts video
+// for the session that replaced it, if any.
+func releaseVideoPause(session *Session) {
+	videoPauseMu.Lock()
+	defer videoPauseMu.Unlock()
+	if videoPausedBy != session {
+		return
+	}
+	videoPausedBy = nil
+	if currentSession != nil && currentSession != session {
+		startNativeVideoLocked(currentSession)
+	}
 }
 
 func onFirstSessionConnected(session *Session) {
@@ -708,7 +882,8 @@ func onFirstSessionConnected(session *Session) {
 // connected can fire before then, racing the assignment.
 func onSessionConnected(session *Session) {
 	notifyFailsafeMode(session)
-	if session.AudioTrack != nil {
+	go osServicesBrowserChanged(session)
+	if session.AudioTrack != nil && effectiveAudioEnabled() {
 		startAudio(session.AudioTrack)
 	}
 }
@@ -718,7 +893,7 @@ func onLastSessionDisconnected() {
 	_ = rpcKeyboardReport(0, keyboardClearStateKeys)
 	// The closing session already released its own audio capture. A replacement
 	// may have connected since the zero-session decision, so do not stop its audio.
-	_ = nativeInstance.VideoStop()
+	stopNativeVideo()
 	_ = applyHostDisplayAdvertisement("last_session_disconnected")
 	startVideoSleepModeTicker()
 }

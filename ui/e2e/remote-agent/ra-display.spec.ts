@@ -6,7 +6,9 @@ import {
   waitForVideoDimensions,
   sshExec,
   skipWithoutDeviceShell,
+  skipWithoutCapability,
 } from "../helpers";
+import { waitForDecodedFrames } from "../helpers/video";
 import { connectedDisplayConnectors, waitForKeyboardReady } from "./remote-agent";
 import { agent, registerSharedSession, remoteHostSetDPMS } from "./shared";
 
@@ -14,9 +16,9 @@ test.describe.configure({ mode: "serial" });
 
 // 1366x768 at 60 Hz, with an 85.5 MHz pixel clock.
 const EDID_1366x768 =
-  "00ffffffffffff0028b401000100000001220103802213780aee95a3544c99260f50540000000101010101010101010101010101010166" +
+  "00ffffffffffff000d2401000100000001220103802213780aee95a3544c99260f50540000000101010101010101010101010101010166" +
   "2156aa51002030468f350058c21000001e000000fc004a65744b564d20313336367837000000fd00384c1e530a00202020202020200000" +
-  "0010002020202020202020202020202000d0";
+  "00100020202020202020202020202020007b";
 
 let sharedPage: Page;
 registerSharedSession(page => (sharedPage = page));
@@ -119,40 +121,51 @@ test.describe("Remote Host Agent: display", () => {
     expect(resolution).toMatch(/^\d+x\d+$/);
 
     const currentEdid = (await callJsonRpc(sharedPage, "getEDID")) as string;
-    const targetEdid = currentEdid === "1920x1080" ? "1280x720" : "1920x1080";
+    const presets = (await callJsonRpc(sharedPage, "getEDIDPresets")) as {
+      name: string;
+      edid: string;
+    }[];
+    const target = presets.find(
+      p =>
+        p.edid.toLowerCase() !== currentEdid.toLowerCase() && /(?:1280x720|1920x1080)/.test(p.name),
+    );
+    expect(target, "need a supported alternate preset").toBeDefined();
+    const targetEdid = target!.edid;
+    const expectedResolution = target!.name.match(/(?:1280x720|1920x1080)/)![0];
 
-    // setEDID may drop the WebSocket/WebRTC connection on some devices,
-    // so tolerate RPC timeouts and reconnect afterwards. The remote agent
-    // may also briefly become unreachable during display re-negotiation.
-    await callJsonRpc(sharedPage, "setEDID", { edid: targetEdid }, 30000).catch(() => {});
-    await new Promise(r => setTimeout(r, 5000));
-    await sharedPage.goto("/", { waitUntil: "networkidle" });
-    await ensureRpcReady(sharedPage);
+    try {
+      // setEDID may drop the WebSocket/WebRTC connection on some devices,
+      // so tolerate RPC timeouts and reconnect afterwards. The remote agent
+      // may also briefly become unreachable during display re-negotiation.
+      await callJsonRpc(sharedPage, "setEDID", { edid: targetEdid }, 30000).catch(() => {});
+      await new Promise(r => setTimeout(r, 5000));
+      await sharedPage.goto("/", { waitUntil: "networkidle" });
+      await ensureRpcReady(sharedPage);
 
-    // Wait for the remote agent to recover and report a resolution.
-    // The agent may be briefly unreachable during display re-negotiation.
-    let newRes: string | null = null;
-    const resDeadline = Date.now() + 15_000;
-    while (Date.now() < resDeadline) {
-      try {
-        newRes = await agent!.getResolution();
-        if (newRes && /^\d+x\d+$/.test(newRes)) break;
-      } catch {
-        /* agent not ready yet */
+      // Wait for the remote agent to recover and report a resolution.
+      // The agent may be briefly unreachable during display re-negotiation.
+      let newRes: string | null = null;
+      const resDeadline = Date.now() + 15_000;
+      while (Date.now() < resDeadline) {
+        try {
+          newRes = await agent!.getResolution();
+          if (newRes === expectedResolution) break;
+        } catch {
+          /* agent not ready yet */
+        }
+        await new Promise(r => setTimeout(r, 1000));
       }
-      await new Promise(r => setTimeout(r, 1000));
+      expect(newRes).not.toBeNull();
+      expect(newRes).toBe(expectedResolution);
+    } finally {
+      // Restore original EDID. This triggers USB disconnect/reconnect.
+      await callJsonRpc(sharedPage, "setEDID", { edid: currentEdid }, 30000).catch(() => {});
+      await new Promise(r => setTimeout(r, 5000));
+
+      await sharedPage.goto("/", { waitUntil: "networkidle" });
+      await ensureRpcReady(sharedPage);
+      await agent!.waitForInputDevices(["keyboard", "absolute_mouse", "relative_mouse"], 15000);
     }
-    expect(newRes).not.toBeNull();
-    expect(newRes).toMatch(/^\d+x\d+$/);
-
-    // Restore original EDID. This triggers USB disconnect/reconnect.
-    await callJsonRpc(sharedPage, "setEDID", { edid: currentEdid }, 30000).catch(() => {});
-    await new Promise(r => setTimeout(r, 5000));
-
-    await sharedPage.goto("/", { waitUntil: "networkidle" });
-    await ensureRpcReady(sharedPage);
-    await agent!.waitForInputDevices(["keyboard", "absolute_mouse", "relative_mouse"], 15000);
-
     // Verify keyboard works after EDID changes
     const kbEvents = await waitForKeyboardReady(agent!, sharedPage);
     expect(kbEvents.length, "keyboard should work after EDID restore").toBeGreaterThan(0);
@@ -202,8 +215,9 @@ test.describe("Remote Host Agent: display", () => {
     await callJsonRpc(sharedPage, "setVideoSleepMode", { duration: originalDuration });
   });
 
-  test("video: non-aligned resolution 1366x768 produces video frames", async () => {
+  test("video: non-aligned resolution 1366x768 produces video frames @custom-edid", async () => {
     test.setTimeout(60_000);
+    await skipWithoutCapability(sharedPage, "custom_edid");
 
     const originalEdid = (await callJsonRpc(sharedPage, "getEDID")) as string;
 
@@ -254,6 +268,33 @@ test.describe("Remote Host Agent: display", () => {
   // ═══════════════════════════════════════════
   // PANEL VISIBILITY: HIDE HEADER BAR / STATUS BAR
   // ═══════════════════════════════════════════
+
+  test("video: a session that takes over shows the picture in less than 1.5 seconds", async () => {
+    test.setTimeout(90_000);
+    await sharedPage.goto("/", { waitUntil: "networkidle" });
+    await waitForWebRTCReady(sharedPage);
+    await waitForDecodedFrames(sharedPage);
+
+    for (let takeover = 1; takeover <= 3; takeover++) {
+      await sharedPage.waitForTimeout(1000 + takeover * 700);
+      await sharedPage.goto("/", { waitUntil: "domcontentloaded" });
+      const firstFrameMs = await sharedPage.evaluate(async () => {
+        const until = async (ready: () => unknown) => {
+          while (!(await ready())) await new Promise(resolve => setTimeout(resolve, 20));
+        };
+        await until(() => window.__kvmTestHooks?.isWebRTCConnected());
+        const connected = performance.now();
+        await until(
+          async () =>
+            ((await window.__kvmTestHooks!.getInboundVideoStats())?.framesDecoded ?? 0) > 0,
+        );
+        return performance.now() - connected;
+      });
+      expect(firstFrameMs, `takeover ${takeover}`).toBeLessThan(1500);
+      await sharedPage.waitForLoadState("networkidle");
+    }
+    await ensureRpcReady(sharedPage);
+  });
 
   test("panel-visibility: hide and show header and status bars via appearance settings", async () => {
     const checkboxFor = (label: string) => sharedPage.getByRole("checkbox", { name: label });

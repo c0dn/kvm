@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo } from "react";
 
 import { JsonRpcResponse, useJsonRpc } from "@hooks/useJsonRpc";
 import { useDeviceUiNavigation } from "@hooks/useAppNavigation";
-import { useDeviceStore } from "@hooks/stores";
+import { useCapability, useDeviceStore } from "@hooks/stores";
 import { Button } from "@components/Button";
 import Checkbox from "@components/Checkbox";
 import { SelectMenuBasic } from "@components/SelectMenuBasic";
@@ -17,9 +17,12 @@ export default function SettingsGeneralRoute() {
   const { send } = useJsonRpc();
   const { navigateTo } = useDeviceUiNavigation();
   const [autoUpdate, setAutoUpdate] = useState(true);
+  // Auto-update also updates OS Services on the connected computer.
+  const osServices = useCapability("os_services");
   const currentVersions = useDeviceStore(state => {
     const { appVersion, systemVersion } = state;
-    if (!appVersion || !systemVersion) return null;
+    // appVersion is "" once known on a device with no separate app.
+    if (appVersion === null || !systemVersion) return null;
     return { appVersion, systemVersion };
   });
 
@@ -104,10 +107,14 @@ export default function SettingsGeneralRoute() {
               title={m.general_check_for_updates()}
               description={
                 <>
-                  {m.general_app_version({
-                    version: currentVersions ? currentVersions.appVersion : m.loading(),
-                  })}
-                  <br />
+                  {(!currentVersions || currentVersions.appVersion) && (
+                    <>
+                      {m.general_app_version({
+                        version: currentVersions ? currentVersions.appVersion : m.loading(),
+                      })}
+                      <br />
+                    </>
+                  )}
                   {m.general_system_version({
                     version: currentVersions ? currentVersions.systemVersion : m.loading(),
                   })}
@@ -126,7 +133,11 @@ export default function SettingsGeneralRoute() {
           <div className="space-y-4">
             <SettingsItem
               title={m.general_auto_update_title()}
-              description={m.general_auto_update_description()}
+              description={
+                osServices
+                  ? m.general_auto_update_description_os_services()
+                  : m.general_auto_update_description()
+              }
             >
               <Checkbox
                 checked={autoUpdate}

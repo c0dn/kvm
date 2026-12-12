@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import {
   createBrowserRouter,
   isRouteErrorResponse,
+  Outlet,
   redirect,
   type RouteObject,
   RouterProvider,
@@ -13,7 +14,7 @@ import { ExclamationTriangleIcon } from "@heroicons/react/16/solid";
 
 import { initTestHooks } from "@/test/testHooks";
 import { CLOUD_API, CLOUD_ENABLE_VERSIONED_UI, DEVICE_API } from "@/ui.config";
-import api from "@/api";
+import api, { localLoginPath } from "@/api";
 import Root from "@/root";
 import { m } from "@localizations/messages.js";
 import Card from "@components/Card";
@@ -43,7 +44,7 @@ const SettingsKeyboardRoute = lazy(() => import("@routes/devices.$id.settings.ke
 const SettingsAdvancedRoute = lazy(() => import("@routes/devices.$id.settings.advanced"));
 const SettingsHardwareRoute = lazy(() => import("@routes/devices.$id.settings.hardware"));
 const SettingsVideoRoute = lazy(() => import("@routes/devices.$id.settings.video"));
-const SettingsAudioRoute = lazy(() => import("@routes/devices.$id.settings.audio"));
+const SettingsOsServicesRoute = lazy(() => import("@routes/devices.$id.settings.os-services"));
 const SettingsAppearanceRoute = lazy(() => import("@routes/devices.$id.settings.appearance"));
 const SettingsGeneralIndexRoute = lazy(() => import("@routes/devices.$id.settings.general._index"));
 const SettingsGeneralRebootRoute = lazy(
@@ -56,6 +57,11 @@ const SettingsNetworkRoute = lazy(() => import("@routes/devices.$id.settings.net
 const SecurityAccessLocalAuthRoute = lazy(
   () => import("@routes/devices.$id.settings.access.local-auth"),
 );
+const SettingsAccessTailscaleRoute = lazy(
+  () => import("@routes/devices.$id.settings.access.tailscale"),
+);
+const SettingsAccessCloudRoute = lazy(() => import("@routes/devices.$id.settings.access.cloud"));
+const SettingsAccessAgentsRoute = lazy(() => import("@routes/devices.$id.settings.access.agents"));
 const SettingsMqttRoute = lazy(() => import("@routes/devices.$id.settings.mqtt"));
 const SettingsMacrosRoute = lazy(() => import("@routes/devices.$id.settings.macros"));
 const SettingsMacrosAddRoute = lazy(() => import("@routes/devices.$id.settings.macros.add"));
@@ -89,7 +95,7 @@ export async function checkDeviceAuth() {
   if (!res.isSetup) throw redirect("/welcome");
 
   const deviceRes = await api.GET(`${DEVICE_API}/device`);
-  if (deviceRes.status === 401) throw redirect("/login-local");
+  if (deviceRes.status === 401) throw redirect(await localLoginPath(deviceRes));
   if (deviceRes.ok) {
     const device = (await deviceRes.json()) as LocalDevice;
     return { authMode: device.authMode };
@@ -103,6 +109,21 @@ export async function checkAuth() {
 }
 
 let router: ReturnType<typeof createBrowserRouter>;
+
+function Shell() {
+  return (
+    <>
+      <Outlet />
+      <Notifications
+        toastOptions={{
+          className:
+            "rounded-sm border-none bg-white text-black shadow-sm outline-1 outline-slate-800/30",
+        }}
+        max={2}
+      />
+    </>
+  );
+}
 
 const getDeviceRoute = (r: Omit<RouteObject, "children" | "index">): RouteObject => ({
   element: <DeviceRoute />,
@@ -179,6 +200,18 @@ const getDeviceRoute = (r: Omit<RouteObject, "children" | "index">): RouteObject
               path: "local-auth",
               element: <SecurityAccessLocalAuthRoute />,
             },
+            {
+              path: "tailscale",
+              element: <SettingsAccessTailscaleRoute />,
+            },
+            {
+              path: "agents",
+              element: <SettingsAccessAgentsRoute />,
+            },
+            {
+              path: "cloud",
+              element: <SettingsAccessCloudRoute />,
+            },
           ],
         },
         {
@@ -186,8 +219,8 @@ const getDeviceRoute = (r: Omit<RouteObject, "children" | "index">): RouteObject
           element: <SettingsVideoRoute />,
         },
         {
-          path: "audio",
-          element: <SettingsAudioRoute />,
+          path: "os-services",
+          element: <SettingsOsServicesRoute />,
         },
         {
           path: "appearance",
@@ -215,44 +248,77 @@ const getDeviceRoute = (r: Omit<RouteObject, "children" | "index">): RouteObject
   ],
 });
 
+const devRoutes: RouteObject[] = import.meta.env.DEV
+  ? [
+      {
+        path: "/playground",
+        lazy: async () => ({
+          Component: (await import("@routes/playground")).default,
+        }),
+      },
+      {
+        path: "/playground/agent",
+        lazy: async () => ({ Component: (await import("@routes/playground.agent")).default }),
+      },
+      {
+        path: "/playground/media",
+        lazy: async () => ({ Component: (await import("@routes/playground.media")).default }),
+      },
+      {
+        path: "/playground/https",
+        lazy: async () => ({ Component: (await import("@routes/playground.https")).default }),
+      },
+    ]
+  : [];
+
 if (isOnDevice) {
   router = createBrowserRouter([
     {
-      path: "/welcome/mode",
-      element: <WelcomeLocalModeRoute />,
-      action: WelcomeLocalModeRoute.action,
-    },
-    {
-      path: "/welcome/password",
-      element: <WelcomeLocalPasswordRoute />,
-      action: WelcomeLocalPasswordRoute.action,
-    },
-    {
-      path: "/welcome",
-      element: <WelcomeRoute />,
-      loader: WelcomeRoute.loader,
-    },
-    {
-      path: "/login-local",
-      element: <LoginLocalRoute />,
-      action: LoginLocalRoute.action,
-      loader: LoginLocalRoute.loader,
-    },
-    getDeviceRoute({
-      path: "/",
-      errorElement: <ErrorBoundary />,
-      HydrateFallback: () => <div className="p-4">{m.loading()}</div>,
-    }),
-    {
-      path: "/adopt",
-      element: <AdoptRoute />,
-      loader: AdoptRoute.loader,
-      errorElement: <ErrorBoundary />,
+      element: <Shell />,
+      HydrateFallback: () => null,
+      children: [
+        ...devRoutes,
+        {
+          path: "/welcome/mode",
+          element: <WelcomeLocalModeRoute />,
+          action: WelcomeLocalModeRoute.action,
+          loader: WelcomeLocalModeRoute.loader,
+        },
+        {
+          path: "/welcome/password",
+          element: <WelcomeLocalPasswordRoute />,
+          action: WelcomeLocalPasswordRoute.action,
+          loader: WelcomeLocalPasswordRoute.loader,
+        },
+        {
+          path: "/welcome",
+          element: <WelcomeRoute />,
+          loader: WelcomeRoute.loader,
+        },
+        {
+          path: "/login-local",
+          element: <LoginLocalRoute />,
+          action: LoginLocalRoute.action,
+          loader: LoginLocalRoute.loader,
+        },
+        getDeviceRoute({
+          path: "/",
+          errorElement: <ErrorBoundary />,
+        }),
+        {
+          path: "/adopt",
+          element: <AdoptRoute />,
+          loader: AdoptRoute.loader,
+          errorElement: <ErrorBoundary />,
+        },
+      ],
     },
   ]);
 } else {
   const routeObjects: RouteObject[] = [
     {
+      element: <Shell />,
+      HydrateFallback: () => null,
       errorElement: <ErrorBoundary />,
       children: [
         { path: "signup", element: <SignupRoute /> },
@@ -315,22 +381,13 @@ if (isOnDevice) {
     });
   }
 
-  router = createBrowserRouter(routeObjects, { basename: import.meta.env.BASE_URL });
+  router = createBrowserRouter(routeObjects, {
+    basename: import.meta.env.BASE_URL,
+  });
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  ReactDOM.createRoot(document.getElementById("root")!).render(
-    <>
-      <RouterProvider router={router} />
-      <Notifications
-        toastOptions={{
-          className:
-            "rounded-sm border-none bg-white text-black shadow-sm outline-1 outline-slate-800/30",
-        }}
-        max={2}
-      />
-    </>,
-  );
+  ReactDOM.createRoot(document.getElementById("root")!).render(<RouterProvider router={router} />);
 });
 
 // eslint-disable-next-line react-refresh/only-export-components

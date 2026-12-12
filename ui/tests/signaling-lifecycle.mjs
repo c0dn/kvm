@@ -3,12 +3,14 @@
 // Run from ui/ after npm run build:device: node tests/signaling-lifecycle.mjs [build dir]
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { resolve, extname } from "node:path";
 import { chromium } from "@playwright/test";
 
 const dist = resolve(process.argv[2] || "../static");
-const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE;
+await access(resolve(dist, "index.html")).catch(() => {
+  throw new Error(`no built UI in ${dist}: run npm run build:device first`);
+});
 const mime = {
   ".js": "text/javascript",
   ".css": "text/css",
@@ -34,8 +36,13 @@ const server = createServer(async (req, res) => {
       ? resolve(dist, path.slice(8))
       : resolve(dist, "index.html");
     if (!file.startsWith(dist + "/")) throw new Error("invalid path");
+    const body = await readFile(file).catch(async () => {
+      const gzipped = await readFile(`${file}.gz`);
+      res.setHeader("Content-Encoding", "gzip");
+      return gzipped;
+    });
     res.setHeader("Content-Type", mime[extname(file)] || "application/octet-stream");
-    res.end(await readFile(file));
+    res.end(body);
   } catch {
     res.writeHead(404);
     res.end();
@@ -43,10 +50,7 @@ const server = createServer(async (req, res) => {
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
-const browser = await chromium.launch({
-  headless: true,
-  ...(executablePath ? { executablePath } : {}),
-});
+const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN, headless: true });
 const failures = [];
 
 async function waitFor(predicate, message) {
@@ -58,8 +62,9 @@ async function waitFor(predicate, message) {
   throw new Error(message);
 }
 
-async function fixture({ deferFirstOffer = false, takeoverHub } = {}) {
+async function fixture({ deferFirstOffer = false, takeoverHub, deviceVersions = ["1.0.0"] } = {}) {
   const context = await browser.newContext();
+  context.setDefaultTimeout(10000);
   const sockets = [];
   const messages = [];
   await context.addInitScript(
@@ -103,7 +108,8 @@ async function fixture({ deferFirstOffer = false, takeoverHub } = {}) {
       }
       messages.push({ socket: sockets.indexOf(socket), ...JSON.parse(raw) });
     });
-    socket.send(JSON.stringify({ type: "device-metadata", data: { deviceVersion: "1.0.0" } }));
+    const deviceVersion = deviceVersions[Math.min(sockets.length, deviceVersions.length) - 1];
+    socket.send(JSON.stringify({ type: "device-metadata", data: { deviceVersion } }));
   });
   await page.goto(origin, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => window.probe.peers.length === 1);
@@ -222,6 +228,18 @@ try {
     await page.waitForTimeout(800);
     assert.equal(sockets.length, 1);
   });
+  const newFirmware = async ({ page, sockets }) => {
+    let loads = 0;
+    page.on("load", () => loads++);
+    sockets[0].close({ code: 1001, reason: "offline test restart" });
+    await waitFor(() => sockets.length === 3, "the open tab kept the old UI");
+    await page.waitForFunction(() => window.probe.peers.length === 1);
+    await page.waitForTimeout(800);
+    assert.equal(loads, 1, "the tab must reload once");
+    assert.equal(sockets.length, 3, "the reloaded tab must stay connected");
+  };
+  newFirmware.options = { deviceVersions: ["1.0.0", "1.0.1"] };
+  await test("an open tab reloads when the device returns with another version", newFirmware);
   const takeoverHub = {};
   const twoClients = async first => {
     const second = await fixture({ takeoverHub });
